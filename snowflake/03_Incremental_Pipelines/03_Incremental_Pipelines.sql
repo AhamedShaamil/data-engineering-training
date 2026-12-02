@@ -1,0 +1,511 @@
+-- DAY 8: Incremental Snowflake Pipelines
+-- Step 1: Configure the training environment
+
+USE WAREHOUSE TRAINING_WH;
+USE DATABASE RETAIL_TRAINING;
+USE SCHEMA RAW;
+
+-- Verify source record counts
+
+SELECT 'ORDERS' AS TABLE_NAME, COUNT(*) AS TOTAL_ROWS
+FROM RAW.ORDERS
+
+UNION ALL
+
+SELECT 'CUSTOMERS', COUNT(*)
+FROM RAW.CUSTOMERS
+
+UNION ALL
+
+SELECT 'PRODUCTS', COUNT(*)
+FROM RAW.PRODUCTS
+
+UNION ALL
+
+SELECT 'STORES', COUNT(*)
+FROM RAW.STORES;
+
+-- Inspect column names and data types
+
+DESCRIBE TABLE RAW.ORDERS;
+
+-- Preview source records
+
+SELECT *
+FROM RAW.ORDERS
+LIMIT 5;
+
+
+-- ==================================================
+-- STEP 2: Create Clean Orders Dynamic Table
+-- ==================================================
+
+CREATE OR REPLACE DYNAMIC TABLE CLEAN.ORDERS_CLEAN
+    TARGET_LAG = '5 minutes'
+    WAREHOUSE = TRAINING_WH
+    REFRESH_MODE = INCREMENTAL
+    INITIALIZE = ON_CREATE
+AS
+
+-- Convert raw VARCHAR values into suitable data types
+WITH TYPED_ORDERS AS (
+    SELECT
+        NULLIF(TRIM(ORDER_ID), '') AS ORDER_ID,
+        TRY_TO_TIMESTAMP_NTZ(ORDER_TS) AS ORDER_TS,
+        NULLIF(TRIM(CUSTOMER_ID), '') AS CUSTOMER_ID,
+        NULLIF(TRIM(PRODUCT_ID), '') AS PRODUCT_ID,
+        NULLIF(TRIM(STORE_ID), '') AS STORE_ID,
+        TRY_TO_NUMBER(QUANTITY, 38, 0) AS QUANTITY,
+        TRY_TO_DECIMAL(UNIT_PRICE, 18, 2) AS UNIT_PRICE,
+        TRY_TO_TIMESTAMP_NTZ(UPDATED_TS) AS UPDATED_TS
+    FROM RAW.ORDERS
+)
+
+-- Filter invalid records and remove duplicate orders
+SELECT
+    ORDER_ID,
+    ORDER_TS,
+    CUSTOMER_ID,
+    PRODUCT_ID,
+    STORE_ID,
+    QUANTITY,
+    UNIT_PRICE,
+    UPDATED_TS,
+    QUANTITY * UNIT_PRICE AS REVENUE
+FROM TYPED_ORDERS
+
+WHERE ORDER_ID IS NOT NULL
+    AND ORDER_TS IS NOT NULL
+    AND CUSTOMER_ID IS NOT NULL
+    AND PRODUCT_ID IS NOT NULL
+    AND STORE_ID IS NOT NULL
+    AND UPDATED_TS IS NOT NULL
+    AND QUANTITY > 0
+    AND UNIT_PRICE >= 0
+
+-- Retain the latest valid version of each order
+QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY ORDER_ID
+    ORDER BY UPDATED_TS DESC, ORDER_TS DESC,
+        CUSTOMER_ID, PRODUCT_ID, STORE_ID,
+        QUANTITY, UNIT_PRICE
+) = 1;
+
+-- Verify Dynamic Table configuration
+
+SHOW DYNAMIC TABLES IN SCHEMA CLEAN;
+
+-- Preview cleaned and transformed orders
+
+SELECT *
+FROM CLEAN.ORDERS_CLEAN
+LIMIT 10;
+
+-- Validate cleaned orders
+
+SELECT
+    COUNT(*) AS TOTAL_ORDERS,
+    COUNT(DISTINCT ORDER_ID) AS UNIQUE_ORDERS,
+    COUNT(*) - COUNT(DISTINCT ORDER_ID) AS DUPLICATES,
+    SUM(REVENUE) AS TOTAL_REVENUE
+FROM CLEAN.ORDERS_CLEAN;
+
+
+-- ==================================================
+-- STEP 3: Create Gold Daily Sales Dynamic Table
+-- ==================================================
+
+CREATE OR REPLACE DYNAMIC TABLE GOLD.DAILY_SALES
+    TARGET_LAG = '5 minutes'
+    WAREHOUSE = TRAINING_WH
+    REFRESH_MODE = INCREMENTAL
+    INITIALIZE = ON_CREATE
+AS
+SELECT
+    CAST(ORDER_TS AS DATE) AS SALES_DATE,
+    STORE_ID,
+    COUNT(*) AS TOTAL_ORDERS,
+    SUM(QUANTITY) AS TOTAL_UNITS_SOLD,
+    SUM(REVENUE) AS TOTAL_REVENUE,
+    ROUND(AVG(REVENUE), 2) AS AVG_ORDER_VALUE
+FROM CLEAN.ORDERS_CLEAN
+
+-- Aggregate sales by date and store
+GROUP BY
+    CAST(ORDER_TS AS DATE),
+    STORE_ID;
+
+    -- Verify Gold Dynamic Table configuration
+
+SHOW DYNAMIC TABLES IN SCHEMA GOLD;
+
+-- Preview daily sales report
+
+SELECT *
+FROM GOLD.DAILY_SALES
+ORDER BY SALES_DATE DESC, STORE_ID
+LIMIT 10;
+
+-- Validate revenue and order count consistency
+
+SELECT
+    'CLEAN' AS LAYER,
+    COUNT(*) AS TOTAL_ORDERS,
+    SUM(REVENUE) AS TOTAL_REVENUE
+FROM CLEAN.ORDERS_CLEAN
+
+UNION ALL
+
+SELECT
+    'GOLD',
+    SUM(TOTAL_ORDERS),
+    SUM(TOTAL_REVENUE)
+FROM GOLD.DAILY_SALES;
+
+-- ==================================================
+-- STEP 4: Data Quality and Refresh Validation
+-- ==================================================
+
+-- Check for invalid records in the Clean layer
+
+SELECT
+    COUNT(*) AS TOTAL_RECORDS,
+    COUNT_IF(ORDER_ID IS NULL) AS INVALID_ORDER_IDS,
+    COUNT_IF(ORDER_TS IS NULL) AS INVALID_DATES,
+    COUNT_IF(QUANTITY IS NULL OR QUANTITY <= 0) 
+        AS INVALID_QUANTITIES,
+    COUNT_IF(UNIT_PRICE IS NULL OR UNIT_PRICE < 0) 
+        AS INVALID_PRICES,
+    COUNT(*) - COUNT(DISTINCT ORDER_ID) 
+        AS DUPLICATE_ORDERS
+FROM CLEAN.ORDERS_CLEAN;
+
+-- Compare source and cleaned record counts
+
+SELECT
+    (SELECT COUNT(*) FROM RAW.ORDERS) AS RAW_RECORDS,
+    (SELECT COUNT(*) FROM CLEAN.ORDERS_CLEAN) AS CLEAN_RECORDS,
+    RAW_RECORDS - CLEAN_RECORDS AS REMOVED_RECORDS;
+
+    -- Inspect Dynamic Table refresh history
+
+SELECT
+    SCHEMA_NAME,
+    NAME,
+    STATE,
+    REFRESH_ACTION,
+    REFRESH_TRIGGER,
+    DATA_TIMESTAMP,
+    REFRESH_START_TIME,
+    REFRESH_END_TIME,
+    STATE_MESSAGE
+FROM TABLE(
+    RETAIL_TRAINING.INFORMATION_SCHEMA.DYNAMIC_TABLE_REFRESH_HISTORY(
+        NAME_PREFIX => 'RETAIL_TRAINING.',
+        RESULT_LIMIT => 100
+    )
+)
+ORDER BY REFRESH_START_TIME DESC;
+
+-- Initialize the target with existing cleaned orders
+
+CREATE TABLE IF NOT EXISTS CLEAN.ORDERS_INCREMENTAL AS
+SELECT *
+FROM CLEAN.ORDERS_CLEAN;
+
+-- Verify initial target records
+
+SELECT
+    COUNT(*) AS TOTAL_RECORDS,
+    COUNT(DISTINCT ORDER_ID) AS UNIQUE_ORDERS,
+    COUNT(*) - COUNT(DISTINCT ORDER_ID) AS DUPLICATES
+FROM CLEAN.ORDERS_INCREMENTAL;
+
+-- Create the Stream if it does not already exist
+
+CREATE STREAM IF NOT EXISTS
+    RETAIL_TRAINING.RAW.ORDERS_STREAM
+ON TABLE RETAIL_TRAINING.RAW.ORDERS
+APPEND_ONLY = FALSE
+SHOW_INITIAL_ROWS = FALSE;
+
+-- Check whether new changes are available
+
+SELECT SYSTEM$STREAM_HAS_DATA(
+    'RETAIL_TRAINING.RAW.ORDERS_STREAM'
+) AS HAS_NEW_DATA;
+
+
+-- ==================================================
+-- STEP 6: Create Scheduled Task with MERGE
+-- ==================================================
+
+CREATE OR REPLACE TASK CLEAN.PROCESS_ORDERS_TASK
+    WAREHOUSE = TRAINING_WH
+    SCHEDULE = '5 MINUTES'
+    WHEN SYSTEM$STREAM_HAS_DATA(
+        'RETAIL_TRAINING.RAW.ORDERS_STREAM'
+    )
+AS
+
+MERGE INTO CLEAN.ORDERS_INCREMENTAL AS T
+USING (
+    -- Convert changed records into suitable data types
+    WITH TYPED_ORDERS AS (
+        SELECT
+            NULLIF(TRIM(ORDER_ID), '') AS ORDER_ID,
+            TRY_TO_TIMESTAMP_NTZ(ORDER_TS) AS ORDER_TS,
+            NULLIF(TRIM(CUSTOMER_ID), '') AS CUSTOMER_ID,
+            NULLIF(TRIM(PRODUCT_ID), '') AS PRODUCT_ID,
+            NULLIF(TRIM(STORE_ID), '') AS STORE_ID,
+            TRY_TO_NUMBER(QUANTITY, 38, 0) AS QUANTITY,
+            TRY_TO_DECIMAL(UNIT_PRICE, 18, 2) AS UNIT_PRICE,
+            TRY_TO_TIMESTAMP_NTZ(UPDATED_TS) AS UPDATED_TS
+        FROM RAW.ORDERS_STREAM
+        WHERE METADATA$ACTION = 'INSERT'
+    )
+
+    -- Validate and deduplicate changed records
+    SELECT
+        *,
+        QUANTITY * UNIT_PRICE AS REVENUE
+    FROM TYPED_ORDERS
+    WHERE ORDER_ID IS NOT NULL
+        AND ORDER_TS IS NOT NULL
+        AND CUSTOMER_ID IS NOT NULL
+        AND PRODUCT_ID IS NOT NULL
+        AND STORE_ID IS NOT NULL
+        AND UPDATED_TS IS NOT NULL
+        AND QUANTITY > 0
+        AND UNIT_PRICE >= 0
+
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY ORDER_ID
+        ORDER BY UPDATED_TS DESC, ORDER_TS DESC,
+            CUSTOMER_ID, PRODUCT_ID, STORE_ID,
+            QUANTITY, UNIT_PRICE
+    ) = 1
+
+) AS S
+
+ON T.ORDER_ID = S.ORDER_ID
+
+-- Update existing orders without accepting older versions
+WHEN MATCHED AND S.UPDATED_TS >= T.UPDATED_TS
+THEN UPDATE SET
+    T.ORDER_TS = S.ORDER_TS,
+    T.CUSTOMER_ID = S.CUSTOMER_ID,
+    T.PRODUCT_ID = S.PRODUCT_ID,
+    T.STORE_ID = S.STORE_ID,
+    T.QUANTITY = S.QUANTITY,
+    T.UNIT_PRICE = S.UNIT_PRICE,
+    T.UPDATED_TS = S.UPDATED_TS,
+    T.REVENUE = S.REVENUE
+
+-- Insert newly received orders
+WHEN NOT MATCHED THEN INSERT (
+    ORDER_ID,
+    ORDER_TS,
+    CUSTOMER_ID,
+    PRODUCT_ID,
+    STORE_ID,
+    QUANTITY,
+    UNIT_PRICE,
+    UPDATED_TS,
+    REVENUE
+)
+VALUES (
+    S.ORDER_ID,
+    S.ORDER_TS,
+    S.CUSTOMER_ID,
+    S.PRODUCT_ID,
+    S.STORE_ID,
+    S.QUANTITY,
+    S.UNIT_PRICE,
+    S.UPDATED_TS,
+    S.REVENUE
+);
+
+-- Activate the scheduled Task
+
+ALTER TASK CLEAN.PROCESS_ORDERS_TASK RESUME;
+
+-- Verify Task configuration and status
+
+SHOW TASKS IN SCHEMA CLEAN;
+
+-- Check for pending changes
+
+SELECT SYSTEM$STREAM_HAS_DATA(
+    'RETAIL_TRAINING.RAW.ORDERS_STREAM'
+) AS HAS_NEW_DATA;
+
+-- ==================================================
+-- STEP 7: Incremental Pipeline Testing
+-- ==================================================
+
+-- Verify the target before testing
+
+SELECT
+    COUNT(*) AS TOTAL_ORDERS,
+    COUNT(DISTINCT ORDER_ID) AS UNIQUE_ORDERS
+FROM CLEAN.ORDERS_INCREMENTAL;
+
+
+-- Insert a new test order into the RAW layer
+
+INSERT INTO RAW.ORDERS (
+    ORDER_ID,
+    ORDER_TS,
+    CUSTOMER_ID,
+    PRODUCT_ID,
+    STORE_ID,
+    QUANTITY,
+    UNIT_PRICE,
+    UPDATED_TS
+)
+SELECT
+    'DAY8_TEST_001',
+    TO_VARCHAR(CURRENT_TIMESTAMP()::TIMESTAMP_NTZ),
+    CUSTOMER_ID,
+    PRODUCT_ID,
+    STORE_ID,
+    '2',
+    '1000.00',
+    TO_VARCHAR(CURRENT_TIMESTAMP()::TIMESTAMP_NTZ)
+FROM CLEAN.ORDERS_CLEAN
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM RAW.ORDERS
+    WHERE ORDER_ID = 'DAY8_TEST_001'
+)
+ORDER BY ORDER_ID
+LIMIT 1;
+
+-- Inspect the newly inserted change
+
+SELECT *
+FROM RAW.ORDERS_STREAM;
+
+-- Trigger the Task immediately
+
+EXECUTE TASK CLEAN.PROCESS_ORDERS_TASK;
+
+-- Confirm that the new order reached the target
+
+SELECT *
+FROM CLEAN.ORDERS_INCREMENTAL
+WHERE ORDER_ID = 'DAY8_TEST_001';
+
+-- Update the previously inserted test order
+
+UPDATE RAW.ORDERS
+SET
+    QUANTITY = '4',
+    UPDATED_TS = TO_VARCHAR(
+        CURRENT_TIMESTAMP()::TIMESTAMP_NTZ
+    )
+WHERE ORDER_ID = 'DAY8_TEST_001';
+
+-- Inspect change data capture records
+
+SELECT
+    ORDER_ID,
+    QUANTITY,
+    METADATA$ACTION,
+    METADATA$ISUPDATE
+FROM RAW.ORDERS_STREAM;
+
+EXECUTE TASK CLEAN.PROCESS_ORDERS_TASK;
+
+SELECT *
+FROM CLEAN.ORDERS_INCREMENTAL
+WHERE ORDER_ID = 'DAY8_TEST_001';
+
+-- Trigger the Task again without new changes
+
+EXECUTE TASK CLEAN.PROCESS_ORDERS_TASK;
+
+-- Validate the final target
+
+SELECT
+    COUNT(*) AS TOTAL_ORDERS,
+    COUNT(DISTINCT ORDER_ID) AS UNIQUE_ORDERS,
+    COUNT(*) - COUNT(DISTINCT ORDER_ID) AS DUPLICATES
+FROM CLEAN.ORDERS_INCREMENTAL;
+
+-- Verify that the Stream has been consumed
+
+SELECT SYSTEM$STREAM_HAS_DATA(
+    'RETAIL_TRAINING.RAW.ORDERS_STREAM'
+) AS HAS_NEW_DATA;
+
+-- Inspect Task execution history
+
+SELECT
+    NAME,
+    STATE,
+    SCHEDULED_FROM,
+    SCHEDULED_TIME,
+    QUERY_START_TIME,
+    COMPLETED_TIME,
+    ERROR_MESSAGE
+FROM TABLE(
+    RETAIL_TRAINING.INFORMATION_SCHEMA.TASK_HISTORY(
+        TASK_NAME => 'PROCESS_ORDERS_TASK',
+        RESULT_LIMIT => 20
+    )
+)
+ORDER BY SCHEDULED_TIME DESC;
+
+-- Remove the synthetic order from the RAW layer
+
+DELETE FROM RAW.ORDERS
+WHERE ORDER_ID = 'DAY8_TEST_001';
+
+-- Remove the synthetic order from the incremental target
+
+DELETE FROM CLEAN.ORDERS_INCREMENTAL
+WHERE ORDER_ID = 'DAY8_TEST_001';
+
+-- Refresh Clean and Gold after removing test data
+
+ALTER DYNAMIC TABLE CLEAN.ORDERS_CLEAN REFRESH;
+
+ALTER DYNAMIC TABLE GOLD.DAILY_SALES REFRESH;
+
+-- Execute the Task once without resuming its schedule
+
+EXECUTE TASK CLEAN.PROCESS_ORDERS_TASK;
+
+-- Verify that all layers contain the original records
+
+SELECT 'RAW' AS LAYER, COUNT(*) AS TOTAL_ORDERS
+FROM RAW.ORDERS
+
+UNION ALL
+
+SELECT 'CLEAN', COUNT(*)
+FROM CLEAN.ORDERS_CLEAN
+
+UNION ALL
+
+SELECT 'INCREMENTAL', COUNT(*)
+FROM CLEAN.ORDERS_INCREMENTAL
+
+UNION ALL
+
+SELECT 'GOLD', SUM(TOTAL_ORDERS)
+FROM GOLD.DAILY_SALES;
+
+-- Suspend automatic Dynamic Table refreshes
+
+ALTER DYNAMIC TABLE GOLD.DAILY_SALES SUSPEND;
+
+ALTER DYNAMIC TABLE CLEAN.ORDERS_CLEAN SUSPEND;
+
+-- Verify final pipeline states
+
+SHOW DYNAMIC TABLES IN DATABASE RETAIL_TRAINING;
+
+SHOW TASKS IN SCHEMA CLEAN;
