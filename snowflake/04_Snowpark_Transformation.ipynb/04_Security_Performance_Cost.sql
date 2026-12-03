@@ -1,0 +1,180 @@
+-- Day 9: Snowpark, Security, Performance and Cost
+-- Step 1: Configure the training environment
+
+USE WAREHOUSE TRAINING_WH;
+
+USE DATABASE RETAIL_TRAINING;
+
+USE SCHEMA CLEAN;
+
+-- Identify the active role and environment
+
+SELECT
+    CURRENT_ROLE(),
+    CURRENT_WAREHOUSE(),
+    CURRENT_DATABASE(),
+    CURRENT_SCHEMA();
+
+-- Verify that yesterday's cleaned data is accessible
+
+SELECT *
+FROM CLEAN.ORDERS_CLEAN
+LIMIT 5;
+
+-- Step 3: Reconcile Clean and Gold layer metrics
+
+SELECT
+    'CLEAN' AS LAYER,
+    COUNT(DISTINCT STORE_ID) AS TOTAL_STORES,
+    COUNT(ORDER_ID) AS TOTAL_ORDERS,
+    SUM(QUANTITY) AS TOTAL_UNITS,
+    SUM(REVENUE) AS TOTAL_REVENUE
+FROM RETAIL_TRAINING.CLEAN.ORDERS_CLEAN
+
+UNION ALL
+
+SELECT
+    'GOLD' AS LAYER,
+    COUNT(*) AS TOTAL_STORES,
+    SUM(TOTAL_ORDERS) AS TOTAL_ORDERS,
+    SUM(TOTAL_UNITS) AS TOTAL_UNITS,
+    SUM(TOTAL_REVENUE) AS TOTAL_REVENUE
+FROM RETAIL_TRAINING.GOLD.STORE_SALES_SNOWPARK;
+
+-- Step 4: Create a read-only analyst role
+
+USE ROLE SECURITYADMIN;
+
+CREATE ROLE IF NOT EXISTS RETAIL_GOLD_ANALYST;
+
+-- Allow the analyst to use the training warehouse
+GRANT USAGE ON WAREHOUSE TRAINING_WH
+TO ROLE RETAIL_GOLD_ANALYST;
+
+-- Allow access to the retail database
+GRANT USAGE ON DATABASE RETAIL_TRAINING
+TO ROLE RETAIL_GOLD_ANALYST;
+
+-- Allow access to the Gold schema
+GRANT USAGE ON SCHEMA RETAIL_TRAINING.GOLD
+TO ROLE RETAIL_GOLD_ANALYST;
+
+-- Allow reading existing Gold tables
+GRANT SELECT ON ALL TABLES IN SCHEMA RETAIL_TRAINING.GOLD
+TO ROLE RETAIL_GOLD_ANALYST;
+
+-- Allow reading existing Gold Dynamic Tables
+GRANT SELECT ON ALL DYNAMIC TABLES IN SCHEMA RETAIL_TRAINING.GOLD
+TO ROLE RETAIL_GOLD_ANALYST;
+
+-- Inspect permissions assigned to the analyst role
+SHOW GRANTS TO ROLE RETAIL_GOLD_ANALYST;
+
+-- Identify the current Snowflake user
+SELECT CURRENT_USER();
+
+-- Assign the analyst role to your training user
+USE ROLE SECURITYADMIN;
+
+GRANT ROLE RETAIL_GOLD_ANALYST
+TO USER "ahamedshamil2003";
+
+-- Switch from administrator to analyst
+USE ROLE RETAIL_GOLD_ANALYST;
+
+-- Disable other active roles for accurate testing
+USE SECONDARY ROLES NONE;
+
+USE WAREHOUSE TRAINING_WH;
+USE DATABASE RETAIL_TRAINING;
+USE SCHEMA GOLD;
+
+-- Confirm the active role
+SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES();
+
+-- Test authorized access
+SELECT *
+FROM RETAIL_TRAINING.GOLD.STORE_SALES_SNOWPARK;
+
+-- Test unauthorized access
+SELECT *
+FROM RETAIL_TRAINING.RAW.ORDERS
+LIMIT 5;
+
+-- Safely test whether the analyst has UPDATE permission
+UPDATE RETAIL_TRAINING.RAW.ORDERS
+SET QUANTITY = '0'
+WHERE 1 = 0;
+
+-- Restore administrative access
+USE ROLE ACCOUNTADMIN;
+
+USE WAREHOUSE TRAINING_WH;
+USE DATABASE RETAIL_TRAINING;
+USE SCHEMA GOLD;
+
+-- Step 6: Query Profile and Performance Analysis
+
+USE ROLE ACCOUNTADMIN;
+USE WAREHOUSE TRAINING_WH;
+
+-- Disable persisted result caching for this session
+ALTER SESSION SET USE_CACHED_RESULT = FALSE;
+
+-- Calculate store-level sales performance
+SELECT
+    STORE_ID,
+    SUM(REVENUE) AS TOTAL_REVENUE,
+    COUNT(ORDER_ID) AS TOTAL_ORDERS,
+    SUM(QUANTITY) AS TOTAL_UNITS
+FROM RETAIL_TRAINING.CLEAN.ORDERS_CLEAN
+GROUP BY STORE_ID
+ORDER BY TOTAL_REVENUE DESC;
+
+-- Step 7: Warehouse configuration and cost controls
+
+USE ROLE ACCOUNTADMIN;
+
+SHOW WAREHOUSES LIKE 'TRAINING_WH';
+
+SHOW WAREHOUSES LIKE 'TRAINING_WH';
+
+SELECT
+    "name",
+    "state",
+    "size",
+    "auto_suspend",
+    "auto_resume"
+FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+
+-- Create an isolated warehouse for performance testing
+CREATE WAREHOUSE DAY9_SMALL_TEST_WH
+    WAREHOUSE_SIZE = 'SMALL'
+    AUTO_SUSPEND = 60
+    AUTO_RESUME = TRUE
+    INITIALLY_SUSPENDED = TRUE;
+
+    -- Switch to the test warehouse
+USE WAREHOUSE DAY9_SMALL_TEST_WH;
+
+-- Disable persisted result caching
+ALTER SESSION SET USE_CACHED_RESULT = FALSE;
+
+-- Execute the same business aggregation
+SELECT
+    STORE_ID,
+    SUM(REVENUE) AS TOTAL_REVENUE,
+    COUNT(ORDER_ID) AS TOTAL_ORDERS,
+    SUM(QUANTITY) AS TOTAL_UNITS
+FROM RETAIL_TRAINING.CLEAN.ORDERS_CLEAN
+GROUP BY STORE_ID
+ORDER BY TOTAL_REVENUE DESC;
+
+-- Switch back to our original warehouse
+USE WAREHOUSE TRAINING_WH;
+
+-- Remove only the temporary test warehouse
+DROP WAREHOUSE DAY9_SMALL_TEST_WH;
+
+-- Restore the default result caching setting
+ALTER SESSION UNSET USE_CACHED_RESULT;
