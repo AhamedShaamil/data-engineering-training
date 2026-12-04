@@ -4,7 +4,7 @@
 
 This repository documents my hands-on data engineering internship training using Snowflake, SQL, Snowpark Python and modern data pipeline techniques.
 
-The objective is to recreate the retail data pipeline implemented in Databricks during Week 1 using Snowflake's native capabilities.
+The objective is to recreate the retail data pipeline implemented in Databricks during Week 1 using Snowflake's native capabilities and to integrate both platforms in a final cross-platform capstone.
 
 ---
 
@@ -852,7 +852,242 @@ The Small warehouse identity and final compute cleanup remain to be confirmed ag
 
 The operational review has been prepared for repository inclusion.
 
-The environment is prepared for Day 10 – Capstone and Technical Presentation, subject to final validation and cleanup checks.
+The Day 9 environment was reused for the Day 10 capstone. The remaining Day 9 warehouse comparison and cleanup checks are documented above.
+
+---
+
+# Day 10 – Capstone and Technical Presentation
+
+## Objective
+
+Integrate the concepts learned during the previous nine days into a retail data engineering capstone using Databricks and Snowflake, with a focus on data quality, incremental processing, business reporting, reconciliation, automation and governance.
+
+## Completed Tasks
+
+- Reviewed the existing Databricks and Snowflake retail pipelines.
+- Integrated store reference data and enriched orders with customer, product and store information.
+- Created Gold reports for store sales, product category sales and customer segment sales.
+- Processed and validated nested JSON order events in Databricks, building on the Snowflake JSON ingestion exercises from Day 7.
+- Loaded the same two incremental CSV files into Snowflake using COPY INTO.
+- Used an append-only Stream and a persistent inbox to capture the incremental batch.
+- Implemented data validation, reference checks, deduplication and quarantine handling.
+- Merged five accepted incremental orders into the capstone target tables.
+- Tested MERGE inserts, updates and repeat execution without duplicate orders.
+- Investigated historical test-data differences between Databricks and Snowflake.
+- Reconciled order counts and revenue using aligned input data.
+- Configured and manually tested a Databricks Job and a Snowflake Task for downstream MERGE and Gold report refreshes.
+- Inspected Auto Loader checkpoint records, execution history and access permissions.
+- Configured a read-only Snowflake reporting role named CAPSTONE_GOLD_READER.
+- Prepared capstone notebooks, SQL scripts, architecture documentation and cross-platform comparison results.
+
+## Capstone Pipeline Architecture
+
+```text
+Historical Retail Data + Incremental CSV Files
+                     |
+                     v
+           Bronze / RAW Ingestion
+                     |
+                     v
+    Type Conversion + Data Quality Checks
+             + Deduplication
+                     |
+          +----------+----------+
+          |                     |
+          v                     v
+     Valid Records          Quarantine
+          |                Rejected Records
+          |                + Rejection Reasons
+          v
+   MERGE into Silver / CLEAN
+          |
+          v
+   Customer + Product + Store Enrichment
+          |
+          v
+       Gold Reports
+          |
+          +-- Store Sales
+          +-- Product Category Sales
+          +-- Customer Segment Sales
+          |
+          v
+   Business Metric Reconciliation
+
+Operational Controls:
+- Databricks Lakeflow Jobs and Snowflake Tasks
+- Checkpoints and Streams
+- Execution History
+- Role-Based Access Control
+```
+
+JSON order events are processed separately from the order sales fact data to avoid duplicating revenue through nested event joins.
+
+## Incremental Processing and Data Quality
+
+The same two incremental files contained ten incoming records.
+
+| Metric | Databricks | Snowflake |
+|---|---:|---:|
+| Incoming records | 10 | 10 |
+| Accepted records | 5 | 5 |
+| Rejected records | 5 | 5 |
+| Unexplained records | 0 | 0 |
+
+### Quarantine Results
+
+| Rejection Reason | Records |
+|---|---:|
+| Duplicate order | 1 |
+| Missing product ID | 1 |
+| Invalid order timestamp | 1 |
+| Negative quantity | 1 |
+| Unknown customer | 1 |
+| **Total** | **5** |
+
+Rejected records were retained with their rejection reasons for investigation rather than silently discarded.
+
+## MERGE and Idempotency
+
+- Inserted previously unseen order IDs into the capstone target.
+- Configured updates to apply only when the incoming updated timestamp is newer.
+- Verified that rerunning the same accepted batch did not introduce duplicate orders.
+- Tested an existing-order update using isolated test tables on both platforms.
+- Preserved the main capstone data during the isolated update tests.
+
+| Isolated Update Test | Before | After |
+|---|---:|---:|
+| Quantity | 1 | 2 |
+| Unit price | 39,999.00 | 39,999.00 |
+| Revenue | 39,999.00 | 79,998.00 |
+
+## Cross-Platform Reconciliation
+
+The original historical order dataset contained 100,000 orders. Five valid incremental orders were added during the capstone.
+
+### Actual Capstone Target Results
+
+| Metric | Databricks | Snowflake |
+|---|---:|---:|
+| Total orders | 100,006 | 100,005 |
+| Unique order IDs | 100,006 | 100,005 |
+| Duplicate order IDs | 0 | 0 |
+| Total revenue | 7,528,930,990.00 | 7,528,904,992.00 |
+
+The initial difference of one order and 25,998.00 in revenue was traced to two earlier Databricks training changes:
+
+- One additional test order contributed 12,999.00 in revenue.
+- A quantity update to an existing historical order contributed another 12,999.00.
+
+A read-only reconciliation query excluded the additional test order and used the original Bronze quantity and price for historical orders. No historical training data was deleted or overwritten to force a match.
+
+### Results After Aligning Historical Inputs
+
+| Metric | Databricks | Snowflake | Status |
+|---|---:|---:|---|
+| Total orders | 100,005 | 100,005 | PASS |
+| Unique order IDs | 100,005 | 100,005 | PASS |
+| Total revenue | 7,528,904,992.00 | 7,528,904,992.00 | PASS |
+
+These results demonstrate aggregate consistency on equivalent inputs, not full row-by-row equality between the physical target tables.
+
+## Gold Business Reports
+
+| Report | Business Purpose |
+|---|---|
+| CAPSTONE_STORE_SALES | Analyse daily sales by store and region |
+| CAPSTONE_CATEGORY_SALES | Analyse daily sales by product category |
+| CAPSTONE_SEGMENT_SALES | Analyse customer segments, orders, revenue and average order value |
+
+The Snowflake Gold reports were reconciled against the Clean layer, with total revenue of 7,528,904,992.00 in each report.
+
+## Snowflake Capstone Objects
+
+All objects below are in the RETAIL_TRAINING database unless otherwise indicated.
+
+| Object | Type | Purpose |
+|---|---|---|
+| RAW.CAPSTONE_ORDERS_BATCH | Table | Store incoming CSV records and source metadata |
+| RAW.CAPSTONE_BATCH_STREAM | Append-only Stream | Capture new incoming records |
+| RAW.CAPSTONE_BATCH_INBOX | Table | Persist captured incremental records |
+| CLEAN.CAPSTONE_BATCH_VALIDATED | View | Validate, type-cast and deduplicate incoming records |
+| CLEAN.CAPSTONE_QUARANTINE | Table | Retain rejected records and rejection reasons |
+| CLEAN.CAPSTONE_ORDERS_CLEAN | Table | Store historical and accepted incremental orders |
+| CLEAN.ORDERS_CAPSTONE_ENRICHED | View | Combine clean orders with reference data |
+| GOLD.CAPSTONE_STORE_SALES | Table | Store and region reporting |
+| GOLD.CAPSTONE_CATEGORY_SALES | Table | Product category reporting |
+| GOLD.CAPSTONE_SEGMENT_SALES | Table | Customer segment reporting |
+| CLEAN.CAPSTONE_MERGE_TEST | Test Table | Isolated update testing |
+| CLEAN.CAPSTONE_REFRESH_TASK | Task | Execute accepted-order MERGE and Gold refreshes |
+| CAPSTONE_GOLD_READER | Account Role | Read-only access to capstone Gold reports |
+
+## Automation and Monitoring
+
+| Validation | Observed Result |
+|---|---|
+| Databricks capstone Job | Succeeded on manual trigger |
+| Snowflake capstone Task | Succeeded on manual trigger |
+| Databricks Auto Loader checkpoint | Two incremental source files recorded |
+| Databricks Delta transaction history | Inspected |
+| Existing Snowflake Task history | Inspected |
+
+The new capstone Job and Task automate downstream MERGE operations and Gold refreshes from previously validated data. Upstream ingestion and quarantine processing are not included in these scheduled definitions.
+
+## Governance and Least Privilege
+
+Databricks Gold access was inspected and SELECT access for the gold_readers group was verified.
+
+The Snowflake CAPSTONE_GOLD_READER role was configured with the following six direct privileges:
+
+| Privilege | Resource |
+|---|---|
+| USAGE | TRAINING_WH |
+| USAGE | RETAIL_TRAINING |
+| USAGE | RETAIL_TRAINING.GOLD |
+| SELECT | GOLD.CAPSTONE_STORE_SALES |
+| SELECT | GOLD.CAPSTONE_CATEGORY_SALES |
+| SELECT | GOLD.CAPSTONE_SEGMENT_SALES |
+
+All six grants were verified. The new capstone role was not assigned to a user or tested in a separate user session during this exercise.
+
+## Cross-Platform Technology Comparison
+
+| Capability | Databricks | Snowflake |
+|---|---|---|
+| Data architecture | Bronze, Silver, Gold | RAW, CLEAN, GOLD |
+| File ingestion | Auto Loader and file readers | Internal stage and COPY INTO |
+| Storage | Delta Lake tables | Native Snowflake tables |
+| Incremental processing | Auto Loader checkpoints and MERGE | Streams and MERGE |
+| Semi-structured processing | JSON parsing and EXPLODE | VARIANT and LATERAL FLATTEN |
+| Data quality | SQL validation and quarantine | SQL validation and quarantine |
+| Orchestration | Lakeflow Jobs | Tasks |
+| Governance | Unity Catalog | Role-Based Access Control |
+| Monitoring | Job history and Delta history | Task History and Query History |
+
+## Design Decisions
+
+- Reused existing training data and reference tables instead of rebuilding all earlier pipelines.
+- Used separate capstone tables and isolated MERGE test tables to protect existing training work.
+- Retained rejected records and source metadata to support investigation.
+- Used timestamp-based MERGE logic and duplicate checks to improve repeatability.
+- Compared aligned historical inputs instead of modifying the original data to force matching totals.
+- Used separate reporting roles and avoided granting unnecessary data modification privileges.
+
+## Limitations and Future Improvements
+
+- Extend automation to include new file ingestion, validation and quarantine processing.
+- Verify recurring scheduled triggers and checkpoint replay with new incoming files.
+- Refine cumulative inbox deduplication into batch-aware processing for subsequent updates.
+- Persist reconciliation and processing metrics for each pipeline run in an audit table.
+- Perform full row-level cross-platform reconciliation and additional late-arriving update tests.
+- Test access using an assigned CAPSTONE_GOLD_READER user.
+- Pause unused schedules and compute resources after testing.
+
+## Status
+
+Day 10 core capstone implementation, aggregate reconciliation, downstream automation tests and governance configuration completed. The architecture and cross-platform comparison documents have been prepared for repository inclusion and technical presentation.
+
+The implementation is a training demonstration, with the production-level improvements listed above remaining open.
 
 ---
 
@@ -905,6 +1140,35 @@ CLEAN.PROCESS_ORDERS_TASK
      v
 CLEAN.ORDERS_INCREMENTAL
 
+Additional Day 10 Capstone Pipeline:
+
+Incremental CSV Files
+     |
+     v
+RAW.CAPSTONE_ORDERS_BATCH
+     |
+     v
+RAW.CAPSTONE_BATCH_STREAM
+     |
+     v
+RAW.CAPSTONE_BATCH_INBOX
+     |
+     v
+CLEAN.CAPSTONE_BATCH_VALIDATED
+     |
+     +-- Rejected --> CLEAN.CAPSTONE_QUARANTINE
+     |
+     +-- Accepted --> CLEAN.CAPSTONE_ORDERS_CLEAN
+                              |
+                              v
+                   CLEAN.ORDERS_CAPSTONE_ENRICHED
+                              |
+                              v
+                     Three Gold Capstone Reports
+
+CLEAN.CAPSTONE_REFRESH_TASK:
+  Accepted-order MERGE + Gold refresh
+
 Operational Controls:
 
 - Query History
@@ -928,6 +1192,12 @@ Operational Controls:
 | 04_Security_Performance_Cost.sql | Reconciliation, RBAC, security testing, performance analysis and warehouse cost controls |
 | 04_Snowpark_Transformation.ipynb | Snowpark session, Clean data retrieval, business aggregation and Gold table creation |
 | Day_09_Operational_Review.md | Operational review covering security, performance and cost |
+| Day_10_Retail_Capstone_Databricks.ipynb | Main Databricks capstone implementation and validation |
+| Day_10_Capstone_Automation.ipynb | Databricks downstream MERGE and Gold report refresh |
+| Day_10_Capstone_Snowflake.sql | Snowflake capstone ingestion, validation, MERGE, reports and Task configuration |
+| Architecture.md | Capstone architecture and data flow |
+| Cross_Platform_Comparison.md | Cross-platform comparison and reconciliation results |
+| Evidence/ | Selected practical execution and validation screenshots |
 
 # Execution Order
 
@@ -957,6 +1227,15 @@ Operational Controls:
 24. Restore the normal query result caching setting.
 25. Stop unused notebook compute services.
 26. Review the operational documentation and supporting evidence.
+27. Open the Day 10 Databricks capstone notebook and inspect the existing training environment and source tables.
+28. Run the capstone ingestion, enrichment, quality checks and MERGE sections in their documented order.
+29. Upload the two incremental CSV files to the Snowflake stage and execute the corresponding capstone SQL sections in order, using the existing training environment.
+30. Verify quarantine counts, MERGE behavior, Gold report totals and the aligned cross-platform reconciliation.
+31. Configure and manually test the capstone Databricks Job and Snowflake Task.
+32. Review checkpoint records, execution history and Gold access permissions.
+33. Review the architecture, comparison report and evidence; suspend unnecessary schedules after testing.
+
+The Day 10 scripts depend on the earlier training objects and the incremental source files. Review the notebook and SQL statements before execution, especially object creation, overwrite and test sections.
 
 ---
 
@@ -968,7 +1247,7 @@ Operational Controls:
 | Day 7 | Structured and Semi-Structured Data Loading | Completed |
 | Day 8 | Incremental Snowflake Pipelines | Implemented - Final validation to be confirmed |
 | Day 9 | Snowpark, Security, Performance and Cost | Core exercises completed - Final comparison and cleanup confirmation pending |
-| Day 10 | Capstone and Technical Presentation | Upcoming |
+| Day 10 | Capstone and Technical Presentation | Core implementation and validation completed; presentation prepared through documentation |
 
 ---
 
@@ -996,6 +1275,12 @@ Operational Controls:
 - Role-Based Access Control
 - Query Profile and Performance Monitoring
 - Warehouse Cost Optimization
+- Databricks and Delta Lake
+- Auto Loader Checkpoints
+- Lakeflow Jobs
+- Quarantine Handling
+- Idempotent MERGE Operations
+- Cross-Platform Reconciliation
 - Git and GitHub
 
 ---
@@ -1007,3 +1292,7 @@ This training repository demonstrates the implementation of a layered retail dat
 The project covers structured and semi-structured data ingestion, data cleaning, business transformations, incremental processing, pipeline automation, Snowpark Python, security, performance monitoring and compute cost optimization.
 
 The practical exercises provide hands-on experience in developing reliable, secure and cost-aware data engineering solutions using Snowflake's native capabilities.
+
+The final capstone extends the training to a cross-platform comparison with Databricks. It demonstrates data quality controls, incremental MERGE operations, aggregate reconciliation of 100,005 orders and 7,528,904,992.00 in revenue on aligned inputs, downstream automation and read-only reporting permissions.
+
+The capstone is a practical training implementation rather than a fully production-ready pipeline. Remaining reliability, automation and audit improvements are documented in the Day 10 section.
